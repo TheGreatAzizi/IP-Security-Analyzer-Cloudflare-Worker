@@ -104,6 +104,17 @@ AbuseIPDB adds reputation and abuse context, including:
 
 The score is affected by abuse history and Tor status. A usage type like `Data Center/Web Hosting/Transit` is displayed as network context only and does not reduce the score by itself.
 
+### 🧭 IP2Location.io Enrichment (Optional)
+
+When an `IP2LOCATIONIO_KEY` is configured, the Worker also queries [IP2Location.io](https://www.ip2location.io) from the server side and adds:
+
+- Country, region, and city
+- ASN and AS name
+- Time zone (UTC offset)
+- Proxy flag (`is_proxy`)
+
+A free IP2Location.io key allows 50,000 lookups per month. On the free plan, `is_proxy` covers public proxies, web proxies, and Tor exit nodes. VPN, datacenter, and residential proxy detection need a paid plan, so this project does not claim VPN detection from IP2Location.io on the free plan. When `is_proxy` is `true`, the score gets the same penalty as a VPN/proxy keyword match.
+
 ### 🕵️ Request Consistency Checks
 
 The Worker checks request headers and Cloudflare signals for suspicious or inconsistent patterns:
@@ -141,6 +152,7 @@ The score decreases only for stronger signals such as:
 | High AbuseIPDB confidence score | High penalty |
 | Abuse reports | Low to high penalty depending on report count |
 | VPN/proxy/privacy keyword match | Penalty |
+| Proxy flag from IP2Location.io | Penalty |
 | Suspicious automation User-Agent | Penalty |
 | Low Cloudflare Bot Management score | Penalty |
 | WebRTC public IP mismatch | Penalty |
@@ -218,6 +230,10 @@ The goal is not to guess hidden private data. The goal is to evaluate observable
     "abuseipdb": {
       "enabled": true,
       "ok": true
+    },
+    "ip2locationIo": {
+      "enabled": false,
+      "ok": false
     }
   },
   "risk": {
@@ -283,6 +299,16 @@ Create an AbuseIPDB API key and add it as:
 ABUSEIPDB_KEY
 ```
 
+### IP2Location.io (Optional)
+
+Create a free IP2Location.io API key at [ip2location.io](https://www.ip2location.io) and add it as:
+
+```text
+IP2LOCATIONIO_KEY
+```
+
+The key is sent as an `Authorization: Bearer` header. If it is not set, the IP2Location.io lookup is skipped.
+
 ### Cloudflare Dashboard Secrets
 
 In Cloudflare Dashboard:
@@ -296,6 +322,7 @@ Add:
 ```text
 IPINFO_TOKEN = your_ipinfo_token
 ABUSEIPDB_KEY = your_abuseipdb_key
+IP2LOCATIONIO_KEY = your_ip2location_io_key
 ```
 
 ### Manual Fallback
@@ -305,6 +332,7 @@ If secrets are not available, fill these values at the top of the Worker file:
 ```javascript
 const MANUAL_IPINFO_TOKEN = "";
 const MANUAL_ABUSEIPDB_KEY = "";
+const MANUAL_IP2LOCATIONIO_KEY = "";
 ```
 
 Using Cloudflare secrets is safer for production.
@@ -352,6 +380,7 @@ The Worker queries external APIs:
 
 - **IPinfo Lite** for ASN and country enrichment
 - **AbuseIPDB** for reputation, report count, Tor flag, usage type, and related abuse context
+- **IP2Location.io** (optional) for location, ASN, and proxy flag
 
 These sources are combined with Cloudflare metadata for better attribution.
 
@@ -634,6 +663,7 @@ npx wrangler deploy
 ```text
 IPINFO_TOKEN
 ABUSEIPDB_KEY
+IP2LOCATIONIO_KEY
 ```
 
 اگر به Secrets دسترسی ندارید، می‌توانید مقدارها را در ابتدای فایل Worker وارد کنید:
@@ -641,6 +671,7 @@ ABUSEIPDB_KEY
 ```javascript
 const MANUAL_IPINFO_TOKEN = "";
 const MANUAL_ABUSEIPDB_KEY = "";
+const MANUAL_IP2LOCATIONIO_KEY = "";
 ```
 
 برای محیط عمومی، استفاده از Secret امن‌تر است.
