@@ -1,5 +1,6 @@
 const MANUAL_IPINFO_TOKEN = "";
 const MANUAL_ABUSEIPDB_KEY = "";
+const MANUAL_IP2LOCATIONIO_KEY = "";
 
 const APP_VERSION = "9.0.0-professional-no-datacenter-penalty";
 
@@ -318,6 +319,42 @@ async function lookupAbuseIpdb(ip, env) {
   return Object.assign({ enabled: true }, result);
 }
 
+async function lookupIp2locationIo(ip, env) {
+  const key = getToken(env, "IP2LOCATIONIO_KEY", MANUAL_IP2LOCATIONIO_KEY);
+
+  if (!key || !ip || ip === "unknown") {
+    return {
+      enabled: false,
+      ok: false,
+      error: "IP2LOCATIONIO_KEY not configured"
+    };
+  }
+
+  const url = "https://api.ip2location.io/?ip=" + encodeURIComponent(ip) + "&format=json";
+
+  const result = await safeFetchJson(url, {
+    headers: {
+      "accept": "application/json",
+      "authorization": "Bearer " + key
+    },
+    cf: {
+      cacheTtl: 300,
+      cacheEverything: true
+    }
+  }, 3500);
+
+  if (!result.ok && result.body) {
+    try {
+      const body = JSON.parse(result.body);
+      if (body && body.error && body.error.error_message) {
+        result.error = result.error + ": " + body.error.error_message;
+      }
+    } catch (err) {}
+  }
+
+  return Object.assign({ enabled: true }, result);
+}
+
 function parseIpinfoLite(payload) {
   if (!payload || !payload.ok || !payload.data) return null;
 
@@ -361,13 +398,38 @@ function parseAbuseIpdb(payload) {
   };
 }
 
-function classifyLocal(base, ipinfoLite, abuse) {
+function parseIp2locationIo(payload) {
+  if (!payload || !payload.ok || !payload.data || payload.data.error) return null;
+
+  const d = payload.data;
+  const proxy = d.proxy && typeof d.proxy === "object" ? d.proxy : null;
+
+  return {
+    ip: d.ip || "",
+    countryCode: d.country_code || "",
+    country: d.country_name || "",
+    region: d.region_name || "",
+    city: d.city_name || "",
+    latitude: typeof d.latitude === "number" ? d.latitude : null,
+    longitude: typeof d.longitude === "number" ? d.longitude : null,
+    zipCode: d.zip_code || "",
+    timeZone: d.time_zone || "",
+    asn: d.asn || "",
+    asName: d.as || "",
+    isProxy: d.is_proxy === true,
+    proxyType: proxy && proxy.proxy_type ? proxy.proxy_type : "",
+    raw: d
+  };
+}
+
+function classifyLocal(base, ipinfoLite, abuse, ip2locationIo) {
   const combinedText = [
     base.isp,
     base.asn,
     ipinfoLite && ipinfoLite.asn,
     ipinfoLite && ipinfoLite.asName,
     ipinfoLite && ipinfoLite.asDomain,
+    ip2locationIo && ip2locationIo.asName,
     abuse && abuse.usageType,
     abuse && abuse.isp,
     abuse && abuse.domain,
@@ -385,11 +447,12 @@ function classifyLocal(base, ipinfoLite, abuse) {
     educationName: hasAny(combinedText, EDUCATION_WORDS),
     corporateName: hasAny(combinedText, CORPORATE_WORDS),
     abuseDatacenterUsage: /data center|datacenter|hosting|web hosting|transit|cdn|commercial/i.test((abuse && abuse.usageType) || ""),
-    abuseTor: Boolean(abuse && abuse.isTor)
+    abuseTor: Boolean(abuse && abuse.isTor),
+    ip2locationIoProxy: Boolean(ip2locationIo && ip2locationIo.isProxy)
   };
 
   let type = "Unknown";
-  if (flags.abuseTor || flags.vpnProxyName) type = "VPN / Proxy / Tor / Privacy Match";
+  if (flags.abuseTor || flags.vpnProxyName || flags.ip2locationIoProxy) type = "VPN / Proxy / Tor / Privacy Match";
   else if (flags.abuseDatacenterUsage || flags.knownHostingAsn || flags.hostingName) type = "Hosting / Datacenter";
   else if (flags.mobileName) type = "Mobile / Cellular";
   else if (flags.residentialName) type = "Likely Residential ISP";
@@ -466,7 +529,7 @@ function analyzeHeaders(base) {
   return findings;
 }
 
-function buildRiskAnalysis(base, local, ipinfoLite, abuse) {
+function buildRiskAnalysis(base, local, ipinfoLite, abuse, ip2locationIo) {
   const findings = [];
   let score = 100;
 
@@ -485,6 +548,20 @@ function buildRiskAnalysis(base, local, ipinfoLite, abuse) {
       message: "AbuseIPDB says this IP is Tor.",
       evidence: {
         isTor: abuse ? abuse.isTor : null
+      }
+    });
+  }
+
+  if (local.flags.ip2locationIoProxy) {
+    add({
+      id: "ip2location_io_proxy",
+      severity: "high",
+      points: 38,
+      message: "IP2Location.io flags this IP as a proxy (is_proxy).",
+      evidence: {
+        isProxy: true,
+        proxyType: ip2locationIo ? ip2locationIo.proxyType || null : null,
+        asName: ip2locationIo ? ip2locationIo.asName : null
       }
     });
   }
@@ -570,6 +647,24 @@ function buildRiskAnalysis(base, local, ipinfoLite, abuse) {
         asDomain: ipinfoLite.asDomain,
         country: ipinfoLite.country,
         countryCode: ipinfoLite.countryCode
+      }
+    });
+  }
+
+  if (ip2locationIo) {
+    add({
+      id: "ip2location_io_enrichment",
+      severity: "info",
+      points: 0,
+      message: "IP2Location.io: " + (ip2locationIo.city || "Unknown city") + ", " + (ip2locationIo.country || "Unknown country") + ", AS" + (ip2locationIo.asn || "?") + " " + (ip2locationIo.asName || "") + ", proxy " + (ip2locationIo.isProxy ? "yes" : "no") + ".",
+      evidence: {
+        countryCode: ip2locationIo.countryCode,
+        region: ip2locationIo.region,
+        city: ip2locationIo.city,
+        timeZone: ip2locationIo.timeZone,
+        asn: ip2locationIo.asn,
+        asName: ip2locationIo.asName,
+        isProxy: ip2locationIo.isProxy
       }
     });
   }
@@ -687,6 +782,7 @@ function buildRiskAnalysis(base, local, ipinfoLite, abuse) {
   const tags = [];
 
   if (local.flags.abuseTor || (abuse && abuse.isTor)) tags.push("Tor");
+  if (local.flags.ip2locationIoProxy) tags.push("Proxy (IP2Location.io)");
   if (local.flags.vpnProxyName) tags.push("VPN/Proxy name match");
   if (local.flags.abuseDatacenterUsage || local.flags.knownHostingAsn || local.flags.hostingName) tags.push("Hosting/Datacenter");
   if (local.flags.mobileName) tags.push("Mobile");
@@ -812,16 +908,19 @@ async function buildFullAnalysis(request, env) {
 
   const results = await Promise.all([
     lookupIpinfoLite(base.ip, env),
-    lookupAbuseIpdb(base.ip, env)
+    lookupAbuseIpdb(base.ip, env),
+    lookupIp2locationIo(base.ip, env)
   ]);
 
   const ipinfoRaw = results[0];
   const abuseRaw = results[1];
+  const ip2locationIoRaw = results[2];
 
   const ipinfoLite = parseIpinfoLite(ipinfoRaw);
   const abuse = parseAbuseIpdb(abuseRaw);
-  const local = classifyLocal(base, ipinfoLite, abuse);
-  const risk = buildRiskAnalysis(base, local, ipinfoLite, abuse);
+  const ip2locationIo = parseIp2locationIo(ip2locationIoRaw);
+  const local = classifyLocal(base, ipinfoLite, abuse, ip2locationIo);
+  const risk = buildRiskAnalysis(base, local, ipinfoLite, abuse, ip2locationIo);
 
   return {
     status: "success",
@@ -893,6 +992,13 @@ async function buildFullAnalysis(request, env) {
         parsed: abuse,
         raw: abuseRaw.ok ? abuseRaw.data : null,
         error: abuseRaw.ok ? null : abuseRaw.error
+      },
+      ip2locationIo: {
+        enabled: Boolean(getToken(env, "IP2LOCATIONIO_KEY", MANUAL_IP2LOCATIONIO_KEY)),
+        ok: Boolean(ip2locationIoRaw.ok && ip2locationIo),
+        parsed: ip2locationIo,
+        raw: ip2locationIoRaw.ok ? ip2locationIoRaw.data : null,
+        error: ip2locationIoRaw.ok ? null : ip2locationIoRaw.error
       }
     },
 
@@ -902,6 +1008,7 @@ async function buildFullAnalysis(request, env) {
       datacenterPolicy: "Datacenter/hosting classification is informational only. It does not reduce score by itself.",
       ipinfoLite: "IPinfo Lite does not provide direct is_vpn/is_proxy/is_tor/is_hosting fields. This Worker uses Lite ASN/name/domain enrichment plus heuristics.",
       abuseipdb: "AbuseIPDB is used for reputation, Tor flag, reports, and usageType. UsageType alone does not reduce score.",
+      ip2locationIo: "IP2Location.io is_proxy on the free plan covers public proxies, web proxies, and Tor exit nodes. VPN, datacenter, and residential proxy detection need a paid plan.",
       realIpBehindVpn: "No website can reliably know the real ISP IP behind a properly configured VPN unless the browser leaks it through WebRTC or another client-side channel.",
       dnsLeak: "A normal Cloudflare Worker cannot see the visitor DNS resolver. Real DNS leak detection needs authoritative DNS logging for unique test subdomains."
     }
@@ -985,6 +1092,8 @@ function renderPage(analysis) {
   const abuse = analysis.externalIntel.abuseipdb;
   const abuseParsed = abuse.parsed || {};
   const ipinfoParsed = ipinfo.parsed || {};
+  const ip2l = analysis.externalIntel.ip2locationIo;
+  const ip2lParsed = ip2l.parsed || {};
   const rawJson = escapeHtml(JSON.stringify(analysis, null, 2));
 
   const findingsHtml = risk.findings.length
@@ -1007,8 +1116,12 @@ function renderPage(analysis) {
     ? (ipinfo.ok ? "Connected" : "Error")
     : "Off";
 
+  const ip2lStatus = ip2l.enabled
+    ? (ip2l.ok ? "Connected" : "Error")
+    : "Off";
+
   const scoreCls = scoreClass(risk.score);
-  const externalOkCount = (ipinfo.ok ? 1 : 0) + (abuse.ok ? 1 : 0);
+  const externalOkCount = (ipinfo.ok ? 1 : 0) + (abuse.ok ? 1 : 0) + (ip2l.ok ? 1 : 0);
   const signalCount = risk.findings ? risk.findings.length : 0;
 
   return `<!doctype html>
@@ -1436,6 +1549,15 @@ pre, .statusbox {
       <div class="metric"><span>Ray ID</span><strong>${escapeHtml(analysis.connection.rayId)}</strong></div>
       <div class="metric"><span>Bot Score</span><strong>${escapeHtml(analysis.cloudflareSignals.botScore ?? "N/A")}</strong></div>
       <div class="metric"><span>Verified Bot</span><strong>${escapeHtml(analysis.cloudflareSignals.verifiedBot === true ? "Yes" : analysis.cloudflareSignals.verifiedBot === false ? "No" : "N/A")}</strong></div>
+    </div>
+
+    <div class="card full">
+      <div class="label">IP2Location.io</div>
+      <div class="metric"><span>Status</span><strong>${escapeHtml(ip2lStatus)}</strong></div>
+      <div class="metric"><span>Location</span><strong>${escapeHtml([ip2lParsed.city, ip2lParsed.region, ip2lParsed.countryCode].filter(Boolean).join(", ") || "N/A")}</strong></div>
+      <div class="metric"><span>ASN</span><strong>${escapeHtml(ip2lParsed.asn ? "AS" + ip2lParsed.asn : "N/A")}</strong></div>
+      <div class="metric"><span>AS Name</span><strong>${escapeHtml(ip2lParsed.asName || "N/A")}</strong></div>
+      <div class="metric"><span>Proxy</span><strong>${escapeHtml(ip2lParsed.isProxy === true ? "Yes" : ip2lParsed.isProxy === false ? "No" : "N/A")}</strong></div>
     </div>
 
     <div class="card full">
